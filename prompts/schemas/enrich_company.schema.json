@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EnrichCompanyResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["is_company_site", "summary", "industry", "has_production", "size_hint", "pain_points", "people"],
+  "properties": {
+    "is_company_site": { "type": "boolean" },
+    "summary": { "type": ["string", "null"], "maxLength": 600 },
+    "industry": { "type": ["string", "null"], "maxLength": 80 },
+    "has_production": { "type": ["boolean", "null"] },
+    "size_hint": { "type": ["string", "null"], "maxLength": 80 },
+    "pain_points": {
+      "type": "array",
+      "maxItems": 3,
+      "items": { "type": "string", "maxLength": 200 }
+    },
+    "people": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["full_name", "title", "evidence"],
+        "properties": {
+          "full_name": { "type": "string", "minLength": 3, "maxLength": 80 },
+          "title": { "type": ["string", "null"], "maxLength": 80 },
+          "evidence": { "type": "string", "maxLength": 300 }
+        }
+      }
+    }
+  }
+}

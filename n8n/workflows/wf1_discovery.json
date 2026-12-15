@@ -1,0 +1,81 @@
+{
+  "id": "lfWF1Discovery01",
+  "name": "WF1 Discovery",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "a1",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads data/companies.csv (falls back to the example file) and normalises each row.\nconst fs = require('fs');\nconst CAMPAIGN = 'demo-food-producers'; // campaigns.name to attach these companies to\n\nconst file = fs.existsSync('/data/companies.csv') ? '/data/companies.csv' : '/data/companies.example.csv';\nconst raw = fs.readFileSync(file, 'utf8').replace(/^﻿/, '');\n\n// Small CSV parser: handles quoted fields, commas and quotes inside quotes.\nfunction parseCsv(text) {\n  const rows = []; let row = []; let field = ''; let quoted = false;\n  for (let i = 0; i < text.length; i++) {\n    const c = text[i];\n    if (quoted) {\n      if (c === '\"' && text[i + 1] === '\"') { field += '\"'; i++; }\n      else if (c === '\"') quoted = false;\n      else field += c;\n    } else if (c === '\"') quoted = true;\n    else if (c === ',') { row.push(field); field = ''; }\n    else if (c === '\\n' || c === '\\r') {\n      if (c === '\\r' && text[i + 1] === '\\n') i++;\n      row.push(field); rows.push(row); row = []; field = '';\n    } else field += c;\n  }\n  if (field !== '' || row.length) { row.push(field); rows.push(row); }\n  return rows.filter(r => r.some(v => v.trim() !== ''));\n}\n\nfunction normaliseDomain(value) {\n  return String(value || '').trim().toLowerCase()\n    .replace(/^https?:\\/\\//, '').replace(/^www\\./, '')\n    .split(/[\\/?#]/)[0].replace(/\\.$/, '');\n}\n\nconst [header, ...lines] = parseCsv(raw);\nconst cols = header.map(h => h.trim().toLowerCase());\nconst seen = new Set();\nconst out = [];\nfor (const line of lines) {\n  const r = Object.fromEntries(cols.map((c, i) => [c, (line[i] || '').trim()]));\n  const domain = normaliseDomain(r.domain || r.website);\n  if (!r.name || !domain || seen.has(domain)) continue;\n  seen.add(domain);\n  out.push({ json: { campaign: CAMPAIGN, name: r.name, domain, city: r.city || null, industry: r.industry || null, source: 'csv' } });\n}\nreturn out;\n"
+      },
+      "id": "a2",
+      "name": "Read companies CSV",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO companies (campaign_id, name, domain, city, industry, source)\nSELECT c.id, j->>'name', j->>'domain', j->>'city', j->>'industry', j->>'source'\nFROM (SELECT $1::jsonb AS j) s\nLEFT JOIN campaigns c ON c.name = s.j->>'campaign'\nON CONFLICT (domain) DO NOTHING\nRETURNING id, domain, status;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "a3",
+      "name": "Insert new companies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Read companies CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read companies CSV": {
+      "main": [
+        [
+          {
+            "node": "Insert new companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

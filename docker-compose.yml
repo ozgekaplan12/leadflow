@@ -1,0 +1,84 @@
+name: leadflow
+
+services:
+  postgres:
+    image: postgres:17-alpine   # current n8n supports Postgres 17+ fully
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: leadflow
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      # Runs once, on the first start with an empty volume:
+      # creates the n8n and nocodb databases, the LeadFlow schema and the demo campaign.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d leadflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      GENERIC_TIMEZONE: ${TIMEZONE}
+      TZ: ${TIMEZONE}
+      N8N_SECURE_COOKIE: "false"          # local http only; remove behind HTTPS
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false" # workflows read LLM_* settings from the environment
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      NODE_FUNCTION_ALLOW_BUILTIN: "fs"    # Code nodes read prompts and CSV files from the mounted folders
+      # LLM settings used by the workflows (OpenAI-compatible chat completions API)
+      LLM_BASE_URL: ${LLM_BASE_URL}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_MODEL: ${LLM_MODEL}
+      LLM_PRICE_IN_PER_MTOK: ${LLM_PRICE_IN_PER_MTOK}
+      LLM_PRICE_OUT_PER_MTOK: ${LLM_PRICE_OUT_PER_MTOK}
+      SITE_URL_SCHEME: ${SITE_URL_SCHEME:-https}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+      - ./data:/data:ro
+      - ./prompts:/prompts:ro
+    ports:
+      - "127.0.0.1:5678:5678"
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # lets n8n reach Ollama running on your computer
+
+  nocodb:
+    image: nocodb/nocodb:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NC_DB: "pg://postgres:5432?u=${POSTGRES_USER}&p=${POSTGRES_PASSWORD}&d=nocodb"
+    volumes:
+      - nocodb_data:/usr/app/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025" # web UI: every email the pipeline "sends" lands here
+      - "127.0.0.1:1025:1025" # SMTP
+
+volumes:
+  pg_data:
+  n8n_data:
+  nocodb_data:

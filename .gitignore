@@ -1,0 +1,7 @@
+.env
+*.log
+__pycache__/
+.venv/
+data/private/
+# your own target list stays local
+data/companies.csv
