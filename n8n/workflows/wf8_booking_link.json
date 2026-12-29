@@ -1,0 +1,89 @@
+{
+  "id": "lfWF8BookingLnk1",
+  "name": "WF8 Booking link",
+  "nodes": [
+    {
+      "id": "d4393bd4-4c65-5a40-bfb7-e7e8a363fff6",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "da020cd4-ed7f-5cc4-a16f-4fddeb7a01ac",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "eae83c94-4bbb-5d50-a4bc-1dcef7020c0a",
+      "name": "Draft booking emails",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- One booking email per interested person, with the scheduling link. It waits for approval like every other email.\n-- The text is a fixed template: a link and a promise of a call need no model.\nINSERT INTO messages (contact_id, campaign_id, step, direction, status, kind, subject, body, thread_id)\nSELECT ct.id, last.campaign_id, last.step + 1, 'out', 'draft', 'booking',\n       'Re: ' || regexp_replace(COALESCE(last.subject, 'your reply'), '^(Re:\\s*)+', '', 'i'),\n       concat_ws(E'\\n\\n',\n         'Hello ' || split_part(ct.full_name, ' ', 1) || ',',\n         'Thank you for your reply. You can pick a time that suits you here:' || E'\\n' || $1::text,\n         'If none of the times work, just answer with two or three that do.',\n         NULLIF($2::text, '')),\n       last.thread_id\nFROM contacts ct\nCROSS JOIN LATERAL (SELECT campaign_id, step, subject, thread_id FROM messages\n                    WHERE contact_id = ct.id AND direction = 'out' AND status = 'sent' ORDER BY step DESC LIMIT 1) last\nCROSS JOIN LATERAL (SELECT p.category, p.needs_review, p.reviewed_at FROM messages m JOIN replies p ON p.message_id = m.id\n                    WHERE m.contact_id = ct.id ORDER BY m.id DESC LIMIT 1) reply\nWHERE $1::text ~ '^https?://' AND ct.stage = 'replied' AND NOT is_suppressed(ct.email)\n  AND reply.category = 'interested' AND (NOT reply.needs_review OR reply.reviewed_at IS NOT NULL)\n  AND NOT EXISTS (SELECT 1 FROM messages b WHERE b.contact_id = ct.id AND b.kind = 'booking')\n  AND NOT EXISTS (SELECT 1 FROM bookings k WHERE k.contact_id = ct.id AND k.status IN ('scheduled', 'rescheduled'))\nON CONFLICT DO NOTHING\nRETURNING id AS message_id, contact_id, subject;",
+        "options": {
+          "queryReplacement": "={{ [ $env.BOOKING_URL || '', [$env.SENDER_NAME, $env.SENDER_COMPANY, $env.SENDER_ADDRESS].filter(Boolean).join('\\n') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Draft booking emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Draft booking emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

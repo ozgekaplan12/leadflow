@@ -1,0 +1,258 @@
+{
+  "id": "lfWF6SendEmails1",
+  "name": "WF6 Send emails",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "wf6-01",
+      "name": "Every 10 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf6-02",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Takes approved emails only, within the campaign's daily limit and, in live mode, in working hours.\n-- A claimed email is \"queued\". If n8n stops in the middle it stays queued and is NOT sent again.\nWITH cfg AS (SELECT $1::text AS mode, $2::text AS tz, $3::int AS h_from, $4::int AS h_to, $5::int AS per_run),\nblocked AS (\n  UPDATE messages m SET status = 'rejected', decided_at = now(),\n    error = CASE WHEN is_suppressed(ct.email) THEN 'on the suppression list' ELSE 'contact is no longer open for this step' END\n  FROM contacts ct\n  WHERE ct.id = m.contact_id AND m.direction = 'out' AND m.status = 'approved'\n    AND (is_suppressed(ct.email) OR ct.email IS NULL OR ct.stage <> CASE WHEN m.kind = 'booking' THEN 'replied' WHEN m.step = 0 THEN 'queued' ELSE 'contacted' END)\n  RETURNING m.id\n),\nused AS (\n  SELECT m.campaign_id, count(*) AS n FROM messages m, cfg\n  WHERE m.direction = 'out' AND m.status IN ('sent', 'queued')\n    AND COALESCE(m.sent_at, m.scheduled_at) >= date_trunc('day', now() AT TIME ZONE cfg.tz) AT TIME ZONE cfg.tz\n  GROUP BY m.campaign_id\n),\nranked AS (\n  SELECT m.id, ca.daily_limit - COALESCE(used.n, 0) AS left_today,\n         row_number() OVER (PARTITION BY m.campaign_id ORDER BY m.step DESC, m.decided_at, m.id) AS rn\n  FROM messages m\n  JOIN campaigns ca ON ca.id = m.campaign_id AND ca.active\n  JOIN contacts ct ON ct.id = m.contact_id\n  LEFT JOIN used ON used.campaign_id = m.campaign_id\n  CROSS JOIN cfg\n  WHERE m.direction = 'out' AND m.status = 'approved' AND m.id NOT IN (SELECT id FROM blocked)\n    AND (cfg.mode <> 'live' OR (ct.email_note NOT LIKE 'demo:%'\n         AND extract(isodow FROM now() AT TIME ZONE cfg.tz) <= 5\n         AND extract(hour FROM now() AT TIME ZONE cfg.tz) >= cfg.h_from\n         AND extract(hour FROM now() AT TIME ZONE cfg.tz) < cfg.h_to))\n),\npicked AS (\n  SELECT m.id FROM messages m JOIN ranked USING (id)\n  WHERE ranked.rn <= ranked.left_today\n  ORDER BY ranked.rn, m.id LIMIT (SELECT per_run FROM cfg)\n  FOR UPDATE OF m SKIP LOCKED\n)\nUPDATE messages m SET status = 'queued', scheduled_at = now()\nFROM contacts ct\nWHERE m.id IN (SELECT id FROM picked) AND m.status = 'approved' AND ct.id = m.contact_id\nRETURNING m.id AS message_id, m.contact_id, m.step, m.subject, m.body, ct.email;",
+        "options": {
+          "queryReplacement": "={{ [ $env.OUTREACH_MODE || 'demo', $env.GENERIC_TIMEZONE || 'UTC', Number($env.SEND_HOUR_FROM || 9), Number($env.SEND_HOUR_TO || 17), Number($env.SEND_PER_RUN || 3) ] }}"
+        }
+      },
+      "id": "wf6-03",
+      "name": "Claim approved emails",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.message_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf6-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        100
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Demo mode never uses the real address: \".invalid\" domains cannot exist (RFC 2606),\n// so even with a wrong SMTP setting no real person is emailed.\nconst live = $env.OUTREACH_MODE === 'live';\nconst m = $json;\nif (!$env.SENDER_EMAIL) throw new Error('SENDER_EMAIL is not set in .env');\nconst name = String($env.SENDER_NAME || '').replace(/[\"<>\\r\\n]/g, '').trim();\nreturn { json: { ...m,\n  to: live ? m.email : m.email.replace('@', '_at_') + '@demo.invalid',\n  from: name ? `\"${name}\" <${$env.SENDER_EMAIL}>` : $env.SENDER_EMAIL,\n} };\n"
+      },
+      "id": "wf6-04",
+      "name": "Set the recipient",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.from }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "wf6-05",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        940,
+        100
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "leadflowSmtp0001",
+          "name": "LeadFlow SMTP"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const m = $('Set the recipient').item.json;\nconst accepted = Array.isArray($json.accepted) && $json.accepted.length > 0;\nconst err = $json.error ? String($json.error.message || $json.error) : accepted ? null : 'SMTP server did not accept the recipient';\nreturn { json: { message_id: m.message_id, ok: !err, smtp_message_id: $json.messageId || null, error: err && err.slice(0, 300) } };\n"
+      },
+      "id": "wf6-06",
+      "name": "Read SMTP answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH r AS (SELECT $1::jsonb AS j),\nmsg AS (\n  UPDATE messages m SET\n    status = CASE WHEN (r.j->>'ok')::boolean THEN 'sent' ELSE 'failed' END,\n    sent_at = CASE WHEN (r.j->>'ok')::boolean THEN now() END,\n    smtp_message_id = r.j->>'smtp_message_id',\n    thread_id = COALESCE((SELECT f.smtp_message_id FROM messages f WHERE f.contact_id = m.contact_id\n                          AND f.direction = 'out' AND f.step = 0 AND f.status = 'sent' LIMIT 1), r.j->>'smtp_message_id'),\n    error = r.j->>'error'\n  FROM r WHERE m.id = (r.j->>'message_id')::bigint\n  RETURNING m.id, m.contact_id, m.status, m.error\n),\nperson AS (\n  UPDATE contacts ct SET stage = 'contacted'\n  FROM msg WHERE ct.id = msg.contact_id AND msg.status = 'sent' AND ct.stage = 'queued'\n  RETURNING ct.id\n)\nSELECT msg.*, (SELECT count(*) FROM person) AS newly_contacted FROM msg;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "wf6-07",
+      "name": "Record result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1420,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 10 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim approved emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Claim approved emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim approved emails": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set the recipient": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email": {
+      "main": [
+        [
+          {
+            "node": "Read SMTP answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read SMTP answer": {
+      "main": [
+        [
+          {
+            "node": "Record result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Set the recipient",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

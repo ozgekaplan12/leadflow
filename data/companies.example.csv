@@ -1,4 +1,9 @@
 name,domain,city,industry
 Example Dairy Co,example-dairy.example,Bursa,dairy
 Sample Juice Works,sample-juice.example,Bursa,beverages
-Demo Ready Meals,demo-meals.example,Bursa,ready meals
+Demo Ready Meals,demo-meals.example,Izmir,ready meals
+Placeholder Springs,placeholder-springs.example,Sakarya,bottled water
+Mockup Meats,mockup-meats.example,Konya,meat processing
+Specimen Foods Trading,specimen-trading.example,Istanbul,food distribution
+Fictional Bistro,fictional-bistro.example,Istanbul,restaurant
+Nowhere Snacks,nowhere-snacks.example,Ankara,snacks

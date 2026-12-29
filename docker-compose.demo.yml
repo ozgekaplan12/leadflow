@@ -1,0 +1,29 @@
+# Offline demo: fictional company websites and SCRIPTED model answers, no accounts or API keys needed.
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --build
+services:
+  demo:
+    image: python:3.13-slim
+    command: ["python", "/app/server.py"]
+    volumes:
+      - ./demo/server.py:/app/server.py:ro
+    networks:
+      default:
+        aliases: # nowhere-snacks.example is left out on purpose: a company without a website
+          - example-dairy.example
+          - sample-juice.example
+          - demo-meals.example
+          - placeholder-springs.example
+          - mockup-meats.example
+          - specimen-trading.example
+          - fictional-bistro.example
+
+  n8n:
+    environment:
+      LLM_BASE_URL: ${DEMO_LLM_BASE_URL:-http://demo/v1} # the scripted answers, unless you point it at a real model
+      LLM_API_KEY: ${DEMO_LLM_API_KEY:-demo}
+      LLM_MODEL: ${DEMO_LLM_MODEL:-scripted-demo}
+      SITE_URL_SCHEME: http
+      OUTREACH_MODE: demo
+      SEND_PER_RUN: 10
+      BOOKING_URL: https://cal.com/demo-seller/intro
+      CAL_WEBHOOK_SECRET: demo-secret

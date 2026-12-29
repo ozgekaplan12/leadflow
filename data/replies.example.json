@@ -1,0 +1,20 @@
+[
+  { "from": "Emre Numune <emre.numune@sample-juice.example>", "subject": "Re: Process water at Sample Juice Works",
+    "textPlain": "Hello,\n\nThis sounds interesting, we are looking at our water use this year. Do you have a free slot next week?\n\nEmre\n\nOn Mon, Demo Seller wrote:\n> If this is not relevant, just reply \"no\" and I will not write again.",
+    "metadata": { "message-id": "<demo-reply-1@sample-juice.example>" } },
+  { "from": "deniz.ornek@example-dairy.example", "subject": "Re: Process water at Example Dairy Co",
+    "textPlain": "No.", "metadata": { "message-id": "<demo-reply-2@example-dairy.example>" } },
+  { "from": "selin.taslak@example-dairy.example", "subject": "Automatic reply: Process water at Example Dairy Co",
+    "textPlain": "I am out of office this week and will answer your email after I am back.",
+    "metadata": { "message-id": "<demo-reply-3@example-dairy.example>" } },
+  { "from": "Ayla Deneme <ayla.deneme@demo-meals.example>", "subject": "Re: Process water at Demo Ready Meals",
+    "textPlain": "Thanks, but our budget is closed. Please ask again next quarter.\n\nAyla",
+    "metadata": { "message-id": "<demo-reply-4@demo-meals.example>" } },
+  { "from": "baris.kurgu@mockup-meats.example", "subject": "Re: Process water at Mockup Meats",
+    "textPlain": "Where did you get my name from?", "metadata": { "message-id": "<demo-reply-5@mockup-meats.example>" } },
+  { "from": "Mail Delivery System <mailer-daemon@mail.example>", "subject": "Undelivered Mail Returned to Sender",
+    "textPlain": "The following address does not exist: kerem.taslak@placeholder-springs.example",
+    "metadata": { "message-id": "<demo-bounce-6@mail.example>" } },
+  { "from": "newsletter@stranger.example", "subject": "Big sale", "textPlain": "Unrelated email from somebody we never wrote to.",
+    "metadata": { "message-id": "<demo-other-7@stranger.example>" } }
+]

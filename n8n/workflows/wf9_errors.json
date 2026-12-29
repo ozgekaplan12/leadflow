@@ -1,0 +1,139 @@
+{
+  "id": "lfWF9ErrorAlert1",
+  "name": "WF9 Error alerts",
+  "nodes": [
+    {
+      "id": "d3ba0623-5dd9-523a-af9b-bbfe5e73dac3",
+      "name": "When a workflow fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "4fe15277-7695-52ec-ba8e-51d53e5b3b91",
+      "name": "Save error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO workflow_errors (workflow, node, message, execution_id)\nVALUES ($1, $2, left($3, 1000), $4)\nRETURNING workflow, node, message;",
+        "options": {
+          "queryReplacement": "={{ [ $json.workflow?.name || 'unknown', $json.execution?.lastNodeExecuted || null, $json.execution?.error?.message || $json.trigger?.error?.message || 'no message', String($json.execution?.id || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "id": "f0399062-2694-5074-b010-df3dfc227d85",
+      "name": "Telegram configured?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ !!$env.TELEGRAM_BOT_TOKEN && !!$env.TELEGRAM_CHAT_ID }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cfdca5ce-4f07-59d3-81d6-6805830f8dd9",
+      "name": "Send alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: ('LeadFlow error in ' + $json.workflow + '\\nStep: ' + $json.node + '\\n' + $json.message).slice(0, 4000) }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "When a workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Save error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save error": {
+      "main": [
+        [
+          {
+            "node": "Telegram configured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram configured?": {
+      "main": [
+        [
+          {
+            "node": "Send alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

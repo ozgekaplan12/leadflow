@@ -1,0 +1,469 @@
+{
+  "id": "lfWF5bApprovals1",
+  "name": "WF5b Telegram approvals",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "wf5-01",
+      "name": "Every minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        100
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf5-02",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Polls Telegram instead of using a webhook, so it works on a laptop without a public address.\n// Without a bot token the workflow stops here; approve in NocoDB by setting messages.status to \"approved\".\nreturn $env.TELEGRAM_BOT_TOKEN && $env.TELEGRAM_CHAT_ID ? [{ json: {} }] : [];\n"
+      },
+      "id": "wf5-03",
+      "name": "Telegram configured?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT q.*, m.kind FROM approval_queue q\nJOIN messages m ON m.id = q.message_id\nWHERE m.notified_at IS NULL\nORDER BY q.created_at LIMIT 10;",
+        "options": {}
+      },
+      "id": "wf5-04",
+      "name": "Drafts to show",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        60
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.message_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf5-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        60
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  chat_id: $env.TELEGRAM_CHAT_ID,\n  text: [\n    ($json.kind === 'booking' ? 'Booking reply' : $json.step === 0 ? 'First email' : 'Follow-up ' + $json.step) + ' #' + $json.message_id,\n    $json.full_name + ($json.title ? ', ' + $json.title : '') + ' at ' + $json.company + ' (fit ' + $json.fit_score + ')',\n    'To: ' + $json.email, '', 'Subject: ' + $json.subject, '', $json.body\n  ].join('\\n').slice(0, 4000),\n  reply_markup: { inline_keyboard: [[\n    { text: 'Approve', callback_data: 'ok:' + $json.message_id },\n    { text: 'Rewrite', callback_data: 're:' + $json.message_id },\n    { text: 'Reject', callback_data: 'no:' + $json.message_id }\n  ]] }\n}) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "wf5-05",
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE messages SET notified_at = now() WHERE id = $1 AND $2 = 'true' RETURNING id;",
+        "options": {
+          "queryReplacement": "={{ [ $('Drafts to show').item.json.message_id, String($json.ok === true) ] }}"
+        }
+      },
+      "id": "wf5-06",
+      "name": "Mark as shown",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1160,
+        60
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COALESCE((SELECT value::bigint FROM app_state WHERE key = 'telegram_offset'), 0) AS next_offset;",
+        "options": {}
+      },
+      "id": "wf5-07",
+      "name": "Last update id",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        340
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/getUpdates' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ offset: Number($json.next_offset), timeout: 0, allowed_updates: ['callback_query'] }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "wf5-08",
+      "name": "Get button presses",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        340
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Only presses from the approver's own chat count. Everything else is skipped, but still marked as read.\nconst ACTION = { ok: 'approved', re: 'rewrite', no: 'rejected' };\nconst out = [];\nfor (const { json } of $input.all()) {\n  for (const u of json.ok && Array.isArray(json.result) ? json.result : []) {\n    const q = u.callback_query;\n    const m = /^(ok|re|no):(\\d{1,15})$/.exec(q?.data || '');\n    const allowed = String(q?.message?.chat?.id) === String($env.TELEGRAM_CHAT_ID);\n    out.push({ json: {\n      update_id: u.update_id,\n      action: m && allowed ? ACTION[m[1]] : 'ignored',\n      message_id: m && allowed ? Number(m[2]) : null,\n      by: q?.from ? 'telegram:' + (q.from.username || q.from.id) : 'telegram',\n      callback_id: q?.id || null,\n      tg_message_id: q?.message?.message_id || null,\n      tg_text: q?.message?.text || '',\n    } });\n  }\n}\nreturn out;\n"
+      },
+      "id": "wf5-09",
+      "name": "Read button presses",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Only a draft can be decided, so a second press or an old button changes nothing.\n-- Reject: this person is not contacted. Rewrite: WF5 writes a new draft, 3 rejected drafts at most.\n-- Booking emails are a template, so Rewrite rejects them and the person answers by hand.\nWITH r AS (SELECT $1::jsonb AS j),\npos AS (\n  INSERT INTO app_state (key, value) SELECT 'telegram_offset', ((r.j->>'update_id')::bigint + 1)::text FROM r\n  ON CONFLICT (key) DO UPDATE SET updated_at = now(),\n    value = GREATEST(app_state.value::bigint, EXCLUDED.value::bigint)::text\n  RETURNING key\n),\ndec AS (\n  UPDATE messages m SET\n    status     = CASE WHEN r.j->>'action' = 'approved' THEN 'approved' ELSE 'rejected' END,\n    decided_at = now(), decided_by = r.j->>'by',\n    error      = CASE WHEN r.j->>'action' = 'rewrite' THEN 'rewrite asked' END\n  FROM r\n  WHERE m.id = (r.j->>'message_id')::bigint AND m.status = 'draft' AND r.j->>'action' <> 'ignored'\n  RETURNING m.id, m.contact_id, m.step, m.kind\n),\nperson AS (\n  UPDATE contacts ct SET stage = CASE WHEN dec.step = 0 THEN 'do_not_contact' ELSE 'lost' END, last_error = 'draft rejected by the approver'\n  FROM r, dec\n  WHERE ct.id = dec.contact_id AND dec.kind = 'sequence' AND (r.j->>'action' = 'rejected'\n     OR (r.j->>'action' = 'rewrite' AND 2 <= (SELECT count(*) FROM messages p\n         WHERE p.contact_id = dec.contact_id AND p.step = dec.step AND p.status = 'rejected')))\n  RETURNING ct.id\n)\nSELECT r.j->>'callback_id' AS callback_id, r.j->>'tg_message_id' AS tg_message_id, r.j->>'tg_text' AS tg_text,\n       CASE WHEN r.j->>'action' = 'ignored' THEN 'Not allowed'\n            WHEN NOT EXISTS (SELECT 1 FROM dec) THEN 'Already decided'\n            WHEN r.j->>'action' = 'approved' THEN 'Approved'\n            WHEN r.j->>'action' = 'rejected' OR EXISTS (SELECT 1 FROM dec WHERE kind = 'booking') THEN 'Rejected'\n            WHEN EXISTS (SELECT 1 FROM person) THEN 'Rejected after 3 drafts'\n            ELSE 'A new draft is coming' END AS result,\n       EXISTS (SELECT 1 FROM dec) AS changed\nFROM r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "wf5-10",
+      "name": "Apply decision",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1400,
+        340
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/answerCallbackQuery' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ callback_query_id: $json.callback_id, text: $json.result }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "wf5-11",
+      "name": "Answer the press",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1640,
+        340
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $('Apply decision').item.json.changed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf5-12",
+      "name": "Decision made?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1880,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/editMessageText' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, message_id: Number($('Apply decision').item.json.tg_message_id), text: ($('Apply decision').item.json.result.toUpperCase() + '\\n\\n' + $('Apply decision').item.json.tg_text).slice(0, 4000) }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "wf5-13",
+      "name": "Remove the buttons",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2120,
+        320
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Every minute": {
+      "main": [
+        [
+          {
+            "node": "Telegram configured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Telegram configured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram configured?": {
+      "main": [
+        [
+          {
+            "node": "Drafts to show",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Last update id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Drafts to show": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Mark as shown",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Last update id": {
+      "main": [
+        [
+          {
+            "node": "Get button presses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get button presses": {
+      "main": [
+        [
+          {
+            "node": "Read button presses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read button presses": {
+      "main": [
+        [
+          {
+            "node": "Apply decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply decision": {
+      "main": [
+        [
+          {
+            "node": "Answer the press",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer the press": {
+      "main": [
+        [
+          {
+            "node": "Decision made?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decision made?": {
+      "main": [
+        [
+          {
+            "node": "Remove the buttons",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

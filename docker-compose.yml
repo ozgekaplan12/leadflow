@@ -8,6 +8,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: leadflow
+      READONLY_PASSWORD: ${READONLY_PASSWORD:-}  # login for the dashboard and the MCP server
     volumes:
       - pg_data:/var/lib/postgresql/data
       # Runs once, on the first start with an empty volume:
@@ -40,7 +41,7 @@ services:
       N8N_SECURE_COOKIE: "false"          # local http only; remove behind HTTPS
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false" # workflows read LLM_* settings from the environment
       N8N_DIAGNOSTICS_ENABLED: "false"
-      NODE_FUNCTION_ALLOW_BUILTIN: "fs"    # Code nodes read prompts and CSV files from the mounted folders
+      NODE_FUNCTION_ALLOW_BUILTIN: "fs,crypto" # Code nodes read mounted files and check the Cal.com signature
       # LLM settings used by the workflows (OpenAI-compatible chat completions API)
       LLM_BASE_URL: ${LLM_BASE_URL}
       LLM_API_KEY: ${LLM_API_KEY}
@@ -48,9 +49,36 @@ services:
       LLM_PRICE_IN_PER_MTOK: ${LLM_PRICE_IN_PER_MTOK}
       LLM_PRICE_OUT_PER_MTOK: ${LLM_PRICE_OUT_PER_MTOK}
       SITE_URL_SCHEME: ${SITE_URL_SCHEME:-https}
+      # Outreach: anything other than "live" is demo mode
+      OUTREACH_MODE: ${OUTREACH_MODE:-demo}
+      REACHER_URL: ${REACHER_URL:-http://reacher:8080}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      SENDER_NAME: ${SENDER_NAME:-}
+      SENDER_EMAIL: ${SENDER_EMAIL:-demo@leadflow.local}
+      SENDER_COMPANY: ${SENDER_COMPANY:-}
+      SENDER_ADDRESS: ${SENDER_ADDRESS:-}
+      SEND_HOUR_FROM: ${SEND_HOUR_FROM:-9}
+      SEND_HOUR_TO: ${SEND_HOUR_TO:-17}
+      SEND_PER_RUN: ${SEND_PER_RUN:-3}
+      # Replies and booking
+      REPLY_REVIEW_BELOW: ${REPLY_REVIEW_BELOW:-0.75}
+      BOOKING_URL: ${BOOKING_URL:-}
+      CAL_WEBHOOK_SECRET: ${CAL_WEBHOOK_SECRET:-}
+      # Read once by n8n/setup.js, which saves them as n8n credentials
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      IMAP_HOST: ${IMAP_HOST:-}
+      IMAP_PORT: ${IMAP_PORT:-993}
+      IMAP_USER: ${IMAP_USER:-}
+      IMAP_PASSWORD: ${IMAP_PASSWORD:-}
     volumes:
       - n8n_data:/home/node/.n8n
       - ./n8n/workflows:/workflows:ro
+      - ./n8n/setup.js:/setup/setup.js:ro
       - ./data:/data:ro
       - ./prompts:/prompts:ro
     ports:
@@ -70,6 +98,27 @@ services:
       - nocodb_data:/usr/app/data
     ports:
       - "127.0.0.1:8080:8080"
+
+  dashboard:
+    build: ./tools
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://leadflow_ro:${READONLY_PASSWORD:-}@postgres:5432/leadflow
+      OUTREACH_MODE: ${OUTREACH_MODE:-demo}
+      PGTZ: ${TIMEZONE}
+    ports:
+      - "127.0.0.1:8090:8090" # shows personal data and has no login: keep it local
+
+  # Email verification, only needed in live mode: docker compose --profile live up -d
+  # It talks to mail servers directly, so outbound port 25 must be open.
+  reacher:
+    image: reacherhq/backend:latest
+    profiles: ["live"]
+    platform: linux/amd64
+    restart: unless-stopped
 
   mailpit:
     image: axllent/mailpit:latest

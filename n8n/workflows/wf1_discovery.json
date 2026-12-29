@@ -75,7 +75,8 @@
     }
   },
   "settings": {
-    "executionOrder": "v1"
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
   },
   "active": false
 }

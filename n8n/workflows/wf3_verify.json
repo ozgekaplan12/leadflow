@@ -1,0 +1,336 @@
+{
+  "id": "lfWF3VerifyEml01",
+  "name": "WF3 Email verification",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "wf3-01",
+      "name": "Every 10 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf3-02",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Take up to 5 people without a checked address. A claim older than one hour can be taken again.\nUPDATE contacts ct SET verify_claimed_at = now(), verify_attempts = verify_attempts + 1\nFROM companies co\nWHERE co.id = ct.company_id AND ct.id IN (\n  SELECT c.id FROM contacts c\n  JOIN companies k ON k.id = c.company_id\n  WHERE c.email_status = 'unknown' AND c.verify_attempts < 3\n    AND c.stage IN ('new', 'queued')\n    AND k.status = 'enriched' AND NOT is_suppressed(k.domain)\n    AND (c.verify_claimed_at IS NULL OR c.verify_claimed_at < now() - interval '1 hour')\n  ORDER BY c.id LIMIT 5\n  FOR UPDATE OF c SKIP LOCKED\n)\nRETURNING ct.id AS contact_id, ct.full_name, ct.email, co.domain;",
+        "options": {}
+      },
+      "id": "wf3-03",
+      "name": "Claim contacts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.contact_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf3-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        100
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Lists the likely addresses of each person, most common pattern first.\n// These are guesses: nothing is used until the mail server confirms it (live mode).\nconst live = $env.OUTREACH_MODE === 'live';\nconst MAP = { ı: 'i', ß: 'ss', æ: 'ae', ø: 'o', ł: 'l', đ: 'd', œ: 'oe', þ: 'th', ð: 'd' };\nconst fold = s => s.replace(/İ/g, 'i').toLowerCase().replace(/[ıßæøłđœþð]/g, c => MAP[c])\n  .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '');\nconst TITLES = new Set(['dr', 'prof', 'ing', 'dipl', 'mr', 'mrs', 'ms', 'herr', 'frau', 'mba', 'phd', 'msc']);\n\nconst out = [];\nfor (const { json: c } of $input.all()) {\n  const parts = fold(c.full_name).split(/[\\s.]+/).map(p => p.replace(/[^a-z-]/g, '')).filter(p => p && !TITLES.has(p));\n  const first = parts[0], last = parts.length > 1 ? parts[parts.length - 1].replace(/-/g, '') : '';\n  let locals = [];\n  if (first && last) locals = [`${first}.${last}`, `${first[0]}.${last}`, `${first[0]}${last}`, first, last];\n  else if (first) locals = [first];\n  const emails = c.email ? [c.email.toLowerCase()] : [...new Set(locals)].map(l => `${l}@${c.domain}`);\n  if (!emails.length) emails.push(null);\n  for (const email of live ? emails : emails.slice(0, 1)) out.push({ json: { contact_id: c.contact_id, email, live } });\n}\nreturn out;\n"
+      },
+      "id": "wf3-04",
+      "name": "Build candidates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.live && !!$json.email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf3-05",
+      "name": "Live mode?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.REACHER_URL || 'http://reacher:8080').replace(/\\/$/, '') + '/v0/check_email' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to_email: $json.email }) }}",
+        "options": {
+          "timeout": 90000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "wf3-06",
+      "name": "Ask Reacher",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Keeps the address next to the answer, also when the call failed.\nconst asked = $('Live mode?').item.json;\nreturn { json: { ...asked, answer: $json } };\n"
+      },
+      "id": "wf3-07",
+      "name": "Pair with address",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One decision per person. \"valid\" only when the server confirmed exactly this mailbox.\nconst people = new Map();\nfor (const { json: j } of $input.all()) {\n  if (!people.has(j.contact_id)) people.set(j.contact_id, []);\n  people.get(j.contact_id).push(j);\n}\nconst out = [];\nfor (const [contact_id, list] of people) {\n  const done = (email, status, note) => out.push({ json: { contact_id, email, status, note } });\n  if (!list[0].email) { done(null, 'invalid', 'no usable name to build an address from'); continue; }\n  if (!list[0].live) { done(list[0].email, 'valid', 'demo: guessed address, not checked'); continue; }\n\n  const verdict = a => (a && a.is_reachable) || 'unknown';\n  const catchAll = a => a?.smtp?.is_catch_all === true;\n  const safe = list.find(j => verdict(j.answer) === 'safe' && !catchAll(j.answer));\n  const risky = list.find(j => verdict(j.answer) === 'risky' || catchAll(j.answer));\n  if (safe) done(safe.email, 'valid', 'confirmed by the mail server');\n  else if (list.some(j => catchAll(j.answer))) done(list[0].email, 'risky', 'domain accepts every address, so this one is a guess');\n  else if (risky) done(risky.email, 'risky', 'mail server answer was not clear');\n  else if (list.every(j => verdict(j.answer) === 'invalid')) done(null, 'invalid', 'none of the usual address patterns exists');\n  else {\n    const e = list.map(j => j.answer?.error).find(Boolean);\n    done(null, 'unknown', ('check failed (3 tries at most): ' + String((e && (e.message || JSON.stringify(e))) || 'no clear answer (is port 25 open?)')).slice(0, 300));\n  }\n}\nreturn out;\n"
+      },
+      "id": "wf3-08",
+      "name": "Pick the best address",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1620,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- An address can belong to one person only. If it is taken, the second person gets none.\nWITH r AS (SELECT $1::jsonb AS j),\ntaken AS (\n  SELECT EXISTS (\n    SELECT 1 FROM contacts c, r\n    WHERE lower(c.email) = lower(r.j->>'email') AND c.id <> (r.j->>'contact_id')::bigint\n  ) AS yes\n)\nUPDATE contacts ct SET\n  email        = CASE WHEN taken.yes THEN NULL ELSE COALESCE(lower(r.j->>'email'), ct.email) END,\n  email_status = CASE WHEN taken.yes THEN 'invalid' ELSE r.j->>'status' END,\n  email_note   = CASE WHEN taken.yes THEN 'address already belongs to another contact' ELSE r.j->>'note' END\nFROM r, taken\nWHERE ct.id = (r.j->>'contact_id')::bigint\nRETURNING ct.id, ct.full_name, ct.email, ct.email_status, ct.email_note;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "wf3-09",
+      "name": "Save address",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1840,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 10 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Claim contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim contacts": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build candidates": {
+      "main": [
+        [
+          {
+            "node": "Live mode?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live mode?": {
+      "main": [
+        [
+          {
+            "node": "Ask Reacher",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Pick the best address",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Reacher": {
+      "main": [
+        [
+          {
+            "node": "Pair with address",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pair with address": {
+      "main": [
+        [
+          {
+            "node": "Pick the best address",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick the best address": {
+      "main": [
+        [
+          {
+            "node": "Save address",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Build candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

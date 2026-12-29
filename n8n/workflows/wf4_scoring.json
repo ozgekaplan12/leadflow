@@ -1,0 +1,262 @@
+{
+  "id": "lfWF4IcpScoring1",
+  "name": "WF4 ICP scoring",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "wf4-01",
+      "name": "Every 10 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf4-02",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- People with an address that are not scored yet. After 3 failed tries they are left for a person.\nUPDATE contacts ct SET score_claimed_at = now(), score_attempts = score_attempts + 1\nFROM companies co JOIN campaigns ca ON ca.id = co.campaign_id\nWHERE co.id = ct.company_id AND ct.id IN (\n  SELECT c.id FROM contacts c\n  JOIN companies k ON k.id = c.company_id\n  JOIN campaigns g ON g.id = k.campaign_id AND g.active\n  WHERE c.fit_score IS NULL AND c.score_attempts < 3\n    AND c.email_status IN ('valid', 'risky') AND c.stage = 'new'\n    AND (c.score_claimed_at IS NULL OR c.score_claimed_at < now() - interval '1 hour')\n  ORDER BY c.id LIMIT 10\n  FOR UPDATE OF c SKIP LOCKED\n)\nRETURNING ct.id AS contact_id, ct.full_name, ct.title, co.name AS company, co.industry, co.city,\n          co.size_hint, co.summary, co.has_production, ca.offer, ca.icp_prompt, ca.min_fit_score;",
+        "options": {}
+      },
+      "id": "wf4-03",
+      "name": "Claim contacts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.contact_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf4-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        100
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const fs = require('fs');\nconst c = $json;\nconst known = v => (v === null || v === undefined || v === '' ? 'unknown' : String(v));\nconst user = [\n  'ICP: ' + c.icp_prompt,\n  'Offer: ' + c.offer,\n  '',\n  'Company: ' + c.company,\n  'Industry: ' + known(c.industry),\n  'City: ' + known(c.city),\n  'Size: ' + known(c.size_hint),\n  'Runs its own production: ' + (c.has_production === null ? 'unknown' : c.has_production ? 'yes' : 'no'),\n  'What it does: ' + known(c.summary),\n  '',\n  'Person: ' + c.full_name,\n  'Title: ' + known(c.title),\n].join('\\n');\nreturn { json: { contact_id: c.contact_id, min_fit_score: c.min_fit_score, llm_request: {\n  model: $env.LLM_MODEL, temperature: 0, response_format: { type: 'json_object' },\n  messages: [{ role: 'system', content: fs.readFileSync('/prompts/score_contact.md', 'utf8') }, { role: 'user', content: user }],\n} } };\n"
+      },
+      "id": "wf4-04",
+      "name": "Prepare LLM request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL.replace(/\\/$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_request) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "wf4-05",
+      "name": "Call LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        100
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const prep = $('Prepare LLM request').item.json;\nconst res = $json;\n\n// Shared part: reads the LLM answer and works out what the call cost.\nconst out = { contact_id: prep.contact_id, called_llm: false, ok: false, model: $env.LLM_MODEL, tokens_in: 0, tokens_out: 0, usd: 0, error: null };\nif (res.error || !Array.isArray(res.choices)) {\n  out.error = 'LLM call failed: ' + String((res.error && (res.error.message || JSON.stringify(res.error))) || 'no choices in response').slice(0, 300);\n  return { json: out };\n}\nout.called_llm = true;\nout.model = res.model || out.model;\nout.tokens_in = Number(res.usage?.prompt_tokens || 0);\nout.tokens_out = Number(res.usage?.completion_tokens || 0);\nout.usd = Number(((out.tokens_in * Number($env.LLM_PRICE_IN_PER_MTOK || 0) + out.tokens_out * Number($env.LLM_PRICE_OUT_PER_MTOK || 0)) / 1e6).toFixed(6));\n\nconst content = String(res.choices[0]?.message?.content || '').replace(/```(?:json)?/gi, '');\nlet r;\ntry {\n  r = JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1));\n} catch (e) {\n  out.error = 'LLM returned invalid JSON: ' + content.slice(0, 200);\n  return { json: out };\n}\n\nconst inRange = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;\nconst reason = typeof r.reason === 'string' ? r.reason.trim().slice(0, 400) : '';\nif (!inRange(r.company_fit, 70) || !inRange(r.person_fit, 30) || !reason) {\n  out.error = 'LLM answer has a missing or out-of-range score: ' + JSON.stringify(r).slice(0, 200);\n  return { json: out };\n}\nout.ok = true;\nout.score = r.company_fit + r.person_fit; // added up here, not by the LLM\nout.reason = `${reason} (company ${r.company_fit}/70, person ${r.person_fit}/30)`;\nout.stage = out.score >= prep.min_fit_score ? 'queued' : 'new';\nreturn { json: out };\n"
+      },
+      "id": "wf4-06",
+      "name": "Check LLM answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH r AS (SELECT $1::jsonb AS j),\nupd AS (\n  UPDATE contacts ct SET\n    fit_score  = COALESCE((r.j->>'score')::int, ct.fit_score),\n    fit_reason = COALESCE(r.j->>'reason', ct.fit_reason),\n    stage      = CASE WHEN ct.stage = 'new' THEN COALESCE(r.j->>'stage', ct.stage) ELSE ct.stage END,\n    last_error = r.j->>'error'\n  FROM r WHERE ct.id = (r.j->>'contact_id')::bigint\n  RETURNING ct.id, ct.full_name, ct.fit_score, ct.stage, ct.last_error\n),\ncost AS (\n  INSERT INTO costs (workflow, provider, model, units_in, units_out, usd, contact_id)\n  SELECT 'WF4 ICP scoring', 'llm', r.j->>'model', (r.j->>'tokens_in')::int, (r.j->>'tokens_out')::int,\n         (r.j->>'usd')::numeric, (r.j->>'contact_id')::bigint\n  FROM r WHERE (r.j->>'called_llm')::boolean\n  RETURNING id\n)\nSELECT upd.*, (SELECT count(*) FROM cost) AS cost_rows FROM upd;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "wf4-07",
+      "name": "Save score",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1420,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 10 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Claim contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim contacts": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare LLM request": {
+      "main": [
+        [
+          {
+            "node": "Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM": {
+      "main": [
+        [
+          {
+            "node": "Check LLM answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check LLM answer": {
+      "main": [
+        [
+          {
+            "node": "Save score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Prepare LLM request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

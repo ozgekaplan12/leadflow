@@ -5,3 +5,5 @@ __pycache__/
 data/private/
 # your own target list stays local
 data/companies.csv
+# test runs on this computer
+local/

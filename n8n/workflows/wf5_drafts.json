@@ -1,0 +1,264 @@
+{
+  "id": "lfWF5EmailDraft1",
+  "name": "WF5 Email drafts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "wf5-01",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf5-02",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Who needs a draft now: a first email, or a follow-up whose day has come and nobody replied.\nWITH sent AS (\n  SELECT contact_id, max(step) AS last_step, min(sent_at) FILTER (WHERE step = 0) AS first_sent\n  FROM messages WHERE direction = 'out' AND status = 'sent' GROUP BY contact_id\n),\ndue AS (\n  SELECT ct.id, COALESCE(s.last_step + 1, 0) AS step\n  FROM contacts ct\n  JOIN companies co ON co.id = ct.company_id\n  JOIN campaigns ca ON ca.id = co.campaign_id AND ca.active\n  LEFT JOIN sent s ON s.contact_id = ct.id\n  WHERE ct.email_status = 'valid' AND ct.fit_score >= ca.min_fit_score\n    AND ($1 <> 'live' OR ct.email_note NOT LIKE 'demo:%')   -- unchecked demo addresses never go live\n    AND NOT is_suppressed(ct.email)\n    AND ct.draft_attempts < 3\n    AND (ct.draft_claimed_at IS NULL OR ct.draft_claimed_at < now() - interval '1 hour')\n    AND CASE WHEN s.last_step IS NULL THEN ct.stage = 'queued'\n             ELSE ct.stage = 'contacted'\n                  AND s.last_step + 2 <= array_length(ca.step_days, 1)\n                  AND now() >= s.first_sent + ca.step_days[s.last_step + 2] * interval '1 day' END\n    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = ct.id AND m.direction = 'out'\n                    AND m.step = COALESCE(s.last_step + 1, 0) AND m.status <> 'rejected')\n),\npicked AS (\n  SELECT c.id FROM contacts c JOIN due ON due.id = c.id\n  ORDER BY due.step DESC, c.fit_score DESC, c.id LIMIT 5\n  FOR UPDATE OF c SKIP LOCKED\n)\nUPDATE contacts ct SET draft_claimed_at = now(), draft_attempts = draft_attempts + 1\nFROM due, companies co, campaigns ca\nWHERE ct.id IN (SELECT id FROM picked) AND due.id = ct.id AND co.id = ct.company_id AND ca.id = co.campaign_id\nRETURNING ct.id AS contact_id, due.step, ct.full_name, ct.title, ct.fit_reason, ct.last_error,\n          co.name AS company, co.industry, co.city, co.summary, co.pain_points,\n          ca.id AS campaign_id, ca.seller_name, ca.offer,\n          (SELECT jsonb_agg(jsonb_build_object('step', m.step, 'subject', m.subject, 'body', m.body) ORDER BY m.step)\n           FROM messages m WHERE m.contact_id = ct.id AND m.direction = 'out' AND m.status = 'sent') AS earlier;",
+        "options": {
+          "queryReplacement": "={{ [ $env.OUTREACH_MODE || 'demo' ] }}"
+        }
+      },
+      "id": "wf5-03",
+      "name": "Claim next emails",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.contact_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf5-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        100
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const fs = require('fs');\nconst c = $json;\nconst known = v => (v === null || v === undefined || v === '' ? 'unknown' : String(v));\nconst lines = [\n  'Step: ' + c.step + (c.step === 0 ? ' (first email)' : ' (follow-up)'),\n  'Seller: ' + c.seller_name,\n  'Offer: ' + c.offer,\n  '',\n  'Company: ' + c.company,\n  'Industry: ' + known(c.industry),\n  'City: ' + known(c.city),\n  'What it does: ' + known(c.summary),\n  'Possible pain points (guesses): ' + ((c.pain_points || []).join('; ') || 'none'),\n  '',\n  'Contact: ' + c.full_name + ', ' + known(c.title),\n];\nfor (const m of c.earlier || []) lines.push('', `Earlier email, step ${m.step}, subject \"${m.subject}\":`, m.body);\nconst user = lines.join('\\n');\n// A new try is told what was wrong with the last one. Kept out of `facts`, so its numbers do not count as known.\nconst why = /^Draft rejected by checks: (.*)$/s.exec(c.last_error || '');\nconst note = why ? '\\n\\nYour last draft was rejected by our checks: ' + why[1] + '. Write a new one without this problem.' : '';\nreturn { json: { contact_id: c.contact_id, campaign_id: c.campaign_id, step: c.step, full_name: c.full_name,\n  first_subject: (c.earlier || [])[0]?.subject || null, facts: user, llm_request: {\n  model: $env.LLM_MODEL, temperature: 0.4, response_format: { type: 'json_object' },\n  messages: [{ role: 'system', content: fs.readFileSync('/prompts/draft_email.md', 'utf8') }, { role: 'user', content: user + note }],\n} } };\n"
+      },
+      "id": "wf5-04",
+      "name": "Prepare LLM request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL.replace(/\\/$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_request) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "wf5-05",
+      "name": "Call LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        100
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Drafts that break a rule are not shown to anyone: the contact is tried again later, 3 times at most.\nconst prep = $('Prepare LLM request').item.json;\nconst res = $json;\n\n// Shared part: reads the LLM answer and works out what the call cost.\nconst out = { contact_id: prep.contact_id, called_llm: false, ok: false, model: $env.LLM_MODEL, tokens_in: 0, tokens_out: 0, usd: 0, error: null };\nif (res.error || !Array.isArray(res.choices)) {\n  out.error = 'LLM call failed: ' + String((res.error && (res.error.message || JSON.stringify(res.error))) || 'no choices in response').slice(0, 300);\n  return { json: out };\n}\nout.called_llm = true;\nout.model = res.model || out.model;\nout.tokens_in = Number(res.usage?.prompt_tokens || 0);\nout.tokens_out = Number(res.usage?.completion_tokens || 0);\nout.usd = Number(((out.tokens_in * Number($env.LLM_PRICE_IN_PER_MTOK || 0) + out.tokens_out * Number($env.LLM_PRICE_OUT_PER_MTOK || 0)) / 1e6).toFixed(6));\n\nconst content = String(res.choices[0]?.message?.content || '').replace(/```(?:json)?/gi, '');\nlet r;\ntry {\n  r = JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1));\n} catch (e) {\n  out.error = 'LLM returned invalid JSON: ' + content.slice(0, 200);\n  return { json: out };\n}\n\nlet subject = typeof r.subject === 'string' ? r.subject.replace(/\\s+/g, ' ').trim() : '';\nconst body = typeof r.body === 'string' ? r.body.replace(/\\r/g, '').trim() : '';\nconst all = subject + '\\n' + body;\nconst words = body.split(/\\s+/).filter(Boolean).length;\nconst [min, max] = prep.step === 0 ? [40, 140] : [15, 90];\nconst digits = s => (s.match(/\\d+(?:[.,]\\d+)*/g) || []).map(n => n.replace(/[.,]/g, ''));\nconst knownNumbers = new Set(digits(prep.facts));\nconst invented = digits(all).filter(n => !knownNumbers.has(n));\nconst names = prep.full_name.toLowerCase().split(/\\s+/).filter(n => n.length > 1);\n\nconst problems = [];\nif (subject.length < 3 || subject.length > 80) problems.push('subject length');\nif (words < min || words > max) problems.push(`${words} words, expected ${min} to ${max}`);\nif (/\\[[^\\]]*\\]|\\{\\{|\\}\\}|<[a-z][^>]*>/i.test(all)) problems.push('placeholder or HTML');\nif (/https?:\\/\\/|www\\./i.test(all)) problems.push('link');\n// Statements about other customers cannot be checked against the input, so they are not allowed at all.\nconst claim = /\\b(?:our|other|many|most|similar) (?:customers|clients|plants|companies|producers|manufacturers)\\b|\\b(?:customers|clients) (?:typically|often|usually|see|save|report)\\b|\\b(?:plants|companies|producers|operations|manufacturers) (?:like yours|with (?:that|this)|often|typically|usually)\\b|\\bwe (?:often |usually |typically )?see\\b/i.exec(all);\nif (claim) problems.push(`claim about other customers: \"${claim[0]}\"`);\nif (invented.length) problems.push('number that is not in the input: ' + invented.join(', '));\nif (!names.some(n => body.slice(0, 80).toLowerCase().includes(n))) problems.push('greeting without the contact name');\nif (problems.length) { out.error = 'Draft rejected by checks: ' + problems.join('; '); return { json: out }; }\n\n// What the approver sees is exactly what is sent, so signature and opt-out line are added here.\nif (prep.step > 0 && prep.first_subject) subject = 'Re: ' + prep.first_subject.replace(/^Re:\\s*/i, '');\nconst footer = [$env.SENDER_NAME, $env.SENDER_COMPANY, $env.SENDER_ADDRESS].filter(Boolean).join('\\n');\nconst optOut = 'If this is not relevant, just reply \"no\" and I will not write again.';\nObject.assign(out, { ok: true, campaign_id: prep.campaign_id, step: prep.step, subject,\n                     body: [body, footer, optOut].filter(Boolean).join('\\n\\n') });\nreturn { json: out };\n"
+      },
+      "id": "wf5-06",
+      "name": "Check draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH r AS (SELECT $1::jsonb AS j),\nins AS (\n  INSERT INTO messages (contact_id, campaign_id, step, direction, status, subject, body)\n  SELECT (r.j->>'contact_id')::bigint, (r.j->>'campaign_id')::bigint, (r.j->>'step')::int, 'out', 'draft',\n         r.j->>'subject', r.j->>'body'\n  FROM r WHERE (r.j->>'ok')::boolean\n  ON CONFLICT DO NOTHING\n  RETURNING id\n),\nupd AS (\n  UPDATE contacts ct SET\n    last_error       = r.j->>'error',\n    draft_attempts   = CASE WHEN (r.j->>'ok')::boolean THEN 0 ELSE ct.draft_attempts END,\n    draft_claimed_at = CASE WHEN (r.j->>'ok')::boolean THEN NULL ELSE ct.draft_claimed_at END\n  FROM r WHERE ct.id = (r.j->>'contact_id')::bigint\n  RETURNING ct.id\n),\ncost AS (\n  INSERT INTO costs (workflow, provider, model, units_in, units_out, usd, contact_id)\n  SELECT 'WF5 Email drafts', 'llm', r.j->>'model', (r.j->>'tokens_in')::int, (r.j->>'tokens_out')::int,\n         (r.j->>'usd')::numeric, (r.j->>'contact_id')::bigint\n  FROM r WHERE (r.j->>'called_llm')::boolean\n  RETURNING id\n)\nSELECT (SELECT id FROM ins) AS message_id, (SELECT id FROM upd) AS contact_id, r.j->>'error' AS error,\n       (SELECT count(*) FROM cost) AS cost_rows\nFROM r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "wf5-07",
+      "name": "Save draft",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1420,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim next emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Claim next emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim next emails": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare LLM request": {
+      "main": [
+        [
+          {
+            "node": "Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM": {
+      "main": [
+        [
+          {
+            "node": "Check draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check draft": {
+      "main": [
+        [
+          {
+            "node": "Save draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Prepare LLM request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

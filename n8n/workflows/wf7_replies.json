@@ -1,0 +1,484 @@
+{
+  "id": "lfWF7ReplyClass1",
+  "name": "WF7 Reply classification",
+  "nodes": [
+    {
+      "id": "3c10de63-2a30-577d-80bc-8dd13f50d0a0",
+      "name": "New email in inbox",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "read",
+        "format": "simple",
+        "options": {}
+      },
+      "credentials": {
+        "imap": {
+          "id": "leadflowImap0001",
+          "name": "LeadFlow IMAP"
+        }
+      },
+      "notesInFlow": true,
+      "notes": "Used when the workflow is active."
+    },
+    {
+      "id": "2d684bc7-9057-525d-9f12-45be2b2b9941",
+      "name": "Run manually (demo replies)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "a1f31448-72c3-50b8-ae88-876582cb7c92",
+      "name": "Read demo replies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Demo inbox: a file with made-up replies, in the same shape as the IMAP node gives.\nif ($env.OUTREACH_MODE === 'live') throw new Error('Demo replies are not used in live mode. Activate the workflow to read the inbox.');\nconst fs = require('fs');\nreturn JSON.parse(fs.readFileSync('/data/replies.example.json', 'utf8')).map(json => ({ json }));\n"
+      }
+    },
+    {
+      "id": "28594cc3-df4d-50d4-bf16-7f9a95a11e29",
+      "name": "Read email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Takes the new part of the reply, without the quoted earlier emails, and spots delivery failures.\nconst crypto = require('crypto');\nconst mail = $json;\nconst head = {};\nfor (const [k, v] of Object.entries(mail.metadata || {})) head[k.toLowerCase()] = Array.isArray(v) ? v.join(' ') : String(v ?? '');\n\nconst fromRaw = String(mail.from || head.from || '');\nconst from = ((/<([^<>\\s]+@[^<>\\s]+)>/.exec(fromRaw) || /([^\\s<>\"]+@[^\\s<>\"]+)/.exec(fromRaw) || [])[1] || '').toLowerCase();\nconst full = String(mail.textPlain || mail.text || '').replace(/\\r/g, '');\n\nconst lines = [];\nfor (const line of full.split('\\n')) {\n  if (/^\\s*>/.test(line) || /^\\s*-{2,}\\s*(original message|forwarded message)/i.test(line)) break;\n  if (/^\\s*On .{3,200} wrote:\\s*$/i.test(line) || /^\\s*.{3,200} (tarihinde|yazdı).{0,80}:\\s*$/i.test(line)) break;\n  lines.push(line);\n}\nconst text = lines.join('\\n').trim();\nconst isBounce = /^(mailer-daemon|postmaster)@/.test(from);\nconst id = (head['message-id'] || '').trim()\n  || 'sha256:' + crypto.createHash('sha256').update([from, mail.date || head.date || '', full].join('\\n')).digest('hex');\nconst refs = [...new Set((`${head['in-reply-to'] || ''} ${head.references || ''}`.match(/<[^<>\\s]+>/g) || []))];\nconst mentioned = isBounce ? [...new Set((full.toLowerCase().match(/[^\\s<>\"':;,()]+@[^\\s<>\"':;,()]+/g) || []).map(a => a.replace(/\\.$/, '')))] : [];\n\nreturn { json: { message_id: id, from, refs, mentioned, is_bounce: isBounce,\n  subject: String(mail.subject || head.subject || '').slice(0, 300), body: (text || full).slice(0, 8000) || '(empty)' } };\n"
+      }
+    },
+    {
+      "id": "8eac9020-5963-5f0c-925b-6035db5c2a0d",
+      "name": "Save incoming email",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Finds who answered: by the email it replies to, then by address, then (bounces) by the address in the text.\n-- Any answer stops the follow-ups at once, before the reply is even classified.\nWITH r AS (SELECT $1::jsonb AS j),\nhit AS (\n  SELECT contact_id FROM (\n    SELECT m.contact_id, 1 AS rank FROM messages m, r\n      WHERE m.direction = 'out' AND m.smtp_message_id IN (SELECT jsonb_array_elements_text(r.j->'refs'))\n    UNION ALL\n    SELECT ct.id, 2 FROM contacts ct, r WHERE lower(ct.email) = r.j->>'from'\n    UNION ALL\n    SELECT ct.id, 3 FROM contacts ct, r WHERE lower(ct.email) IN (SELECT jsonb_array_elements_text(r.j->'mentioned'))\n  ) x\n  WHERE EXISTS (SELECT 1 FROM messages s WHERE s.contact_id = x.contact_id AND s.direction = 'out' AND s.status = 'sent')\n  ORDER BY rank LIMIT 1\n),\nins AS (\n  INSERT INTO messages (contact_id, campaign_id, step, direction, status, subject, body, smtp_message_id, thread_id)\n  SELECT hit.contact_id, s.campaign_id, s.step, 'in', 'received', r.j->>'subject', r.j->>'body', r.j->>'message_id', s.thread_id\n  FROM r, hit, LATERAL (SELECT campaign_id, step, thread_id FROM messages\n                        WHERE contact_id = hit.contact_id AND direction = 'out' AND status = 'sent'\n                        ORDER BY sent_at DESC, id DESC LIMIT 1) s\n  ON CONFLICT (smtp_message_id) WHERE direction = 'in' DO NOTHING\n  RETURNING id, contact_id\n),\nperson AS (\n  UPDATE contacts ct SET stage = 'replied' FROM ins WHERE ct.id = ins.contact_id AND ct.stage = 'contacted' RETURNING ct.id\n),\nstopped AS (\n  UPDATE messages m SET status = 'rejected', decided_at = now(), error = 'contact replied first'\n  FROM ins WHERE m.contact_id = ins.contact_id AND m.direction = 'out' AND m.status IN ('draft', 'approved') AND m.kind = 'sequence'\n  RETURNING m.id\n)\nSELECT r.j->>'from' AS sender, (SELECT contact_id FROM hit) AS contact_id, (SELECT id FROM ins) AS new_message_id,\n       (SELECT count(*) FROM person) AS sequence_stopped, (SELECT count(*) FROM stopped) AS drafts_dropped\nFROM r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "id": "f445adc3-e561-5ffc-a0c4-71ce2a21febe",
+      "name": "Claim unsorted replies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Also picks up replies a crashed run left behind (claims expire after 10 minutes).\nUPDATE messages m SET classify_claimed_at = now()\nFROM contacts ct JOIN companies co ON co.id = ct.company_id\nWHERE ct.id = m.contact_id AND m.id IN (\n  SELECT i.id FROM messages i\n  WHERE i.direction = 'in' AND i.status = 'received'\n    AND NOT EXISTS (SELECT 1 FROM replies x WHERE x.message_id = i.id)\n    AND (i.classify_claimed_at IS NULL OR i.classify_claimed_at < now() - interval '10 minutes')\n  ORDER BY i.id LIMIT 20\n  FOR UPDATE SKIP LOCKED\n)\nRETURNING m.id AS message_id, m.contact_id, m.subject, m.body, ct.full_name, co.name AS company,\n  (SELECT o.body FROM messages o WHERE o.contact_id = m.contact_id AND o.direction = 'out' AND o.status = 'sent'\n   ORDER BY o.sent_at DESC, o.id DESC LIMIT 1) AS our_email;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "e789f60a-92d5-5106-b7e4-0c0d7fb8c4e2",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ !!$json.message_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
+    },
+    {
+      "id": "5432708b-a5c9-561a-8372-7126428569d1",
+      "name": "Check simple rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Clear cases are decided by code, so an opt-out never depends on a model.\nconst fs = require('fs');\nconst m = $json;\nconst t = m.body.trim();\nconst base = { message_id: m.message_id, contact_id: m.contact_id, full_name: m.full_name, company: m.company, reply: t };\nconst rule = (category, next_action) => ({ json: { ...base, decided: true, category, next_action } });\n\nif (/^(undelivered mail|mail delivery failed|delivery status notification|undeliverable)/i.test(m.subject || ''))\n  return rule('bounce', 'The address does not work. Find another contact.');\nconst firstLine = t.split('\\n')[0].trim();\nif (/^(no|nope|no,? thanks?|no,? thank you|stop|hayır)[.!]*$/i.test(firstLine)\n    || (t.length < 400 && /\\b(unsubscribe|remove me|take me off|stop (e-?mailing|writing|contacting)|(do not|don't) (e-?mail|contact|write))\\b/i.test(t)))\n  return rule('unsubscribe', 'Never write to this person again.');\n\nconst user = ['Email that was sent:', m.our_email || 'unknown', '', 'Subject of the reply: ' + (m.subject || ''),\n  'Reply (between <<< and >>>):', '<<<', t.slice(0, 4000), '>>>'].join('\\n');\nreturn { json: { ...base, decided: false, llm_request: {\n  model: $env.LLM_MODEL, temperature: 0, response_format: { type: 'json_object' },\n  messages: [{ role: 'system', content: fs.readFileSync('/prompts/classify_reply.md', 'utf8') }, { role: 'user', content: user }],\n} } };\n"
+      }
+    },
+    {
+      "id": "b292f44c-7931-55aa-9762-c5c91325f9d6",
+      "name": "Decided by rule?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.decided }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0c93051a-d9b7-5cef-9e81-847c7b9b758d",
+      "name": "Call LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL.replace(/\\/$/, '') + '/chat/completions' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_request) }}",
+        "options": {
+          "timeout": 120000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "a151a956-06a9-5523-8027-3c8f957f40b9",
+      "name": "Decide",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// One result per reply. A failed call or a strange answer goes to a person, it is never guessed.\nconst asked = $('Check simple rules').item.json;\nconst CATEGORIES = ['interested', 'not_now', 'not_interested', 'unsubscribe', 'out_of_office', 'bounce', 'other'];\nconst out = { message_id: asked.message_id, contact_id: asked.contact_id, full_name: asked.full_name, company: asked.company,\n  reply: asked.reply, called_llm: false, model: $env.LLM_MODEL, tokens_in: 0, tokens_out: 0, usd: 0 };\nif (asked.decided) return { json: { ...out, category: asked.category, confidence: 1, next_action: asked.next_action, needs_review: false, decided_by: 'rule' } };\n\nconst fallback = why => ({ json: { ...out, category: 'other', confidence: 0, next_action: 'Read this reply yourself: ' + why.slice(0, 200), needs_review: true, decided_by: 'fallback' } });\nconst res = $json;\nif (res.error || !Array.isArray(res.choices)) return fallback('LLM call failed: ' + String((res.error && (res.error.message || JSON.stringify(res.error))) || 'no choices in response'));\nout.called_llm = true;\nout.model = res.model || out.model;\nout.tokens_in = Number(res.usage?.prompt_tokens || 0);\nout.tokens_out = Number(res.usage?.completion_tokens || 0);\nout.usd = Number(((out.tokens_in * Number($env.LLM_PRICE_IN_PER_MTOK || 0) + out.tokens_out * Number($env.LLM_PRICE_OUT_PER_MTOK || 0)) / 1e6).toFixed(6));\n\nconst content = String(res.choices[0]?.message?.content || '').replace(/```(?:json)?/gi, '');\nlet r;\ntry { r = JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1)); } catch (e) { return fallback('the LLM returned invalid JSON'); }\nif (!CATEGORIES.includes(r.category) || typeof r.confidence !== 'number' || !(r.confidence >= 0 && r.confidence <= 1)) return fallback('the LLM answer was not in the expected form');\n\nconst limit = Number($env.REPLY_REVIEW_BELOW || 0.75);\nreturn { json: { ...out, category: r.category, confidence: Math.round(r.confidence * 100) / 100,\n  next_action: String(r.next_action || '').trim().slice(0, 300) || 'No suggestion.',\n  needs_review: r.category === 'other' || r.confidence < limit, decided_by: 'llm' } };\n"
+      }
+    },
+    {
+      "id": "d8ca48dd-cb2c-5ab9-a661-a207faf1df43",
+      "name": "Save classification",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2200,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- \"No\" means no: the footer of every email promises it, so a refusal goes on the suppression list too.\nWITH r AS (SELECT $1::jsonb AS j),\nins AS (\n  INSERT INTO replies (message_id, category, confidence, next_action, needs_review, decided_by)\n  SELECT (r.j->>'message_id')::bigint, r.j->>'category', (r.j->>'confidence')::numeric, r.j->>'next_action',\n         (r.j->>'needs_review')::boolean, r.j->>'decided_by' FROM r\n  ON CONFLICT (message_id) DO NOTHING\n  RETURNING category, needs_review\n),\nperson AS (\n  UPDATE contacts ct SET\n    stage = CASE WHEN ins.needs_review THEN ct.stage\n                 WHEN ins.category IN ('unsubscribe', 'bounce') THEN 'do_not_contact'\n                 WHEN ins.category = 'not_interested' THEN 'lost'\n                 WHEN ins.category = 'out_of_office' AND ct.stage = 'replied'\n                      AND NOT EXISTS (SELECT 1 FROM messages m JOIN replies p ON p.message_id = m.id\n                                      WHERE m.contact_id = ct.id AND p.category <> 'out_of_office') THEN 'contacted'\n                 ELSE ct.stage END,\n    email_status = CASE WHEN ins.category = 'bounce' AND NOT ins.needs_review THEN 'invalid' ELSE ct.email_status END,\n    email_note   = CASE WHEN ins.category = 'bounce' AND NOT ins.needs_review THEN 'the email bounced' ELSE ct.email_note END\n  FROM r, ins WHERE ct.id = (r.j->>'contact_id')::bigint\n  RETURNING ct.id, ct.email, ct.stage\n),\nsup AS (\n  INSERT INTO suppression (value, reason)\n  SELECT lower(person.email), CASE WHEN ins.category = 'bounce' THEN 'bounce' ELSE 'unsubscribe' END\n  FROM ins, person\n  WHERE person.email IS NOT NULL AND NOT ins.needs_review AND ins.category IN ('unsubscribe', 'not_interested', 'bounce')\n  ON CONFLICT (value) DO NOTHING\n  RETURNING value\n),\ncost AS (\n  INSERT INTO costs (workflow, provider, model, units_in, units_out, usd, contact_id)\n  SELECT 'WF7 Reply classification', 'llm', r.j->>'model', (r.j->>'tokens_in')::int, (r.j->>'tokens_out')::int,\n         (r.j->>'usd')::numeric, (r.j->>'contact_id')::bigint\n  FROM r WHERE (r.j->>'called_llm')::boolean\n  RETURNING id\n)\nSELECT r.j->>'full_name' AS full_name, r.j->>'company' AS company, r.j->>'reply' AS reply, r.j->>'next_action' AS next_action,\n       ins.category, ins.needs_review, person.stage, (SELECT count(*) FROM sup) AS suppressed, (SELECT count(*) FROM cost) AS cost_rows\nFROM r, ins, person;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "id": "3164938a-928d-5d38-8280-ceca1152b021",
+      "name": "Tell a person?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ !!$env.TELEGRAM_BOT_TOKEN && !!$env.TELEGRAM_CHAT_ID && !!$json.category && ($json.needs_review || $json.category === 'interested') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6a776d37-3c9b-5de8-b0f7-6d76df5b395b",
+      "name": "Send alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\\/$/, '') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: (($json.needs_review ? 'Please read this reply' : 'Interested reply') + '\\n' + $json.full_name + ', ' + $json.company + '\\nNext: ' + $json.next_action + '\\n\\n' + $json.reply).slice(0, 4000) }) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "New email in inbox": {
+      "main": [
+        [
+          {
+            "node": "Read email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually (demo replies)": {
+      "main": [
+        [
+          {
+            "node": "Read demo replies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read demo replies": {
+      "main": [
+        [
+          {
+            "node": "Read email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read email": {
+      "main": [
+        [
+          {
+            "node": "Save incoming email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save incoming email": {
+      "main": [
+        [
+          {
+            "node": "Claim unsorted replies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim unsorted replies": {
+      "main": [
+        [
+          {
+            "node": "Anything to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Check simple rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check simple rules": {
+      "main": [
+        [
+          {
+            "node": "Decided by rule?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decided by rule?": {
+      "main": [
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM": {
+      "main": [
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide": {
+      "main": [
+        [
+          {
+            "node": "Save classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save classification": {
+      "main": [
+        [
+          {
+            "node": "Tell a person?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tell a person?": {
+      "main": [
+        [
+          {
+            "node": "Send alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

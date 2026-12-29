@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ScoreContactResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["company_fit", "person_fit", "reason"],
+  "properties": {
+    "company_fit": { "type": "integer", "minimum": 0, "maximum": 70 },
+    "person_fit": { "type": "integer", "minimum": 0, "maximum": 30 },
+    "reason": { "type": "string", "minLength": 1, "maxLength": 400 }
+  }
+}

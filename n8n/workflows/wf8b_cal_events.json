@@ -1,0 +1,185 @@
+{
+  "id": "lfWF8bCalEvents1",
+  "name": "WF8b Cal.com events",
+  "nodes": [
+    {
+      "id": "5327c617-ad6e-5e02-9cfa-b5ce10baa060",
+      "name": "Cal.com webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadflow-cal",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "053a691a-55a7-544d-8df1-3ed37c0eda09"
+    },
+    {
+      "id": "b1157bc8-597f-5df0-b876-71594554dd15",
+      "name": "Check signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Cal.com signs the raw body with the webhook secret. Anything without a valid signature is refused.\nconst crypto = require('crypto');\nconst secret = $env.CAL_WEBHOOK_SECRET;\nconst item = $input.first();\nconst refuse = why => [{ json: { valid: false, why } }];\nif (!secret) return refuse('CAL_WEBHOOK_SECRET is not set');\n\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst given = Buffer.from(String(item.json.headers['x-cal-signature-256'] || ''), 'hex');\nconst wanted = crypto.createHmac('sha256', secret).update(raw).digest();\nif (given.length !== wanted.length || !crypto.timingSafeEqual(given, wanted)) return refuse('wrong signature');\n\nlet event;\ntry { event = JSON.parse(raw.toString('utf8')); } catch (e) { return refuse('body is not JSON'); }\nconst p = event.payload || {};\nconst TYPES = { BOOKING_CREATED: 'created', BOOKING_RESCHEDULED: 'rescheduled', BOOKING_CANCELLED: 'cancelled' };\nreturn [{ json: { valid: true, type: TYPES[event.triggerEvent] || 'ignored', uid: p.uid || null, old_uid: p.rescheduleUid || null,\n  start: p.startTime || null, emails: (p.attendees || []).map(a => String(a.email || '').toLowerCase()).filter(Boolean) } }];\n"
+      }
+    },
+    {
+      "id": "cd25bf4b-dbe8-5951-9b8e-5f9d81ee0868",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b40df831-6056-54da-b0cd-92728bedfc64",
+      "name": "Save booking",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Cal.com may send the same event twice; the event id keeps it to one row.\n-- A booking by an unknown address is not lost: it is written to workflow_errors for a person.\nWITH r AS (SELECT $1::jsonb AS j),\nwho AS (\n  SELECT ct.id FROM contacts ct, r WHERE lower(ct.email) IN (SELECT jsonb_array_elements_text(r.j->'emails')) ORDER BY ct.id LIMIT 1\n),\nmoved AS (\n  UPDATE bookings b SET start_at = (r.j->>'start')::timestamptz, status = 'rescheduled', cal_event_id = r.j->>'uid',\n    old_event_ids = array_append(b.old_event_ids, b.cal_event_id)\n  FROM r WHERE r.j->>'type' = 'rescheduled' AND b.cal_event_id IN (r.j->>'old_uid', r.j->>'uid')\n  RETURNING b.contact_id\n),\nmade AS (\n  INSERT INTO bookings (contact_id, start_at, cal_event_id)\n  SELECT who.id, (r.j->>'start')::timestamptz, r.j->>'uid' FROM r, who\n  WHERE r.j->>'type' IN ('created', 'rescheduled') AND r.j->>'uid' IS NOT NULL AND r.j->>'start' IS NOT NULL\n    AND NOT EXISTS (SELECT 1 FROM moved)\n    AND NOT EXISTS (SELECT 1 FROM bookings o WHERE r.j->>'uid' = ANY (o.old_event_ids))   -- late copy of an event that was moved since\n  ON CONFLICT (cal_event_id) DO NOTHING\n  RETURNING contact_id\n),\ngone AS (\n  UPDATE bookings b SET status = 'cancelled' FROM r\n  WHERE r.j->>'type' = 'cancelled' AND b.cal_event_id = r.j->>'uid' AND b.status <> 'cancelled'\n  RETURNING b.contact_id\n),\nperson AS (\n  UPDATE contacts ct SET stage = CASE WHEN ct.id IN (SELECT contact_id FROM gone) THEN 'replied' ELSE 'booked' END\n  WHERE (ct.id IN (SELECT contact_id FROM made UNION SELECT contact_id FROM moved) AND ct.stage NOT IN ('won', 'lost', 'do_not_contact'))\n     OR (ct.id IN (SELECT contact_id FROM gone) AND ct.stage = 'booked')\n  RETURNING ct.id\n),\nlost AS (\n  INSERT INTO workflow_errors (workflow, node, message)\n  SELECT 'WF8b Cal.com events', 'Save booking', 'Booking ' || COALESCE(r.j->>'uid', '?') || ' by an unknown address, starts ' || COALESCE(r.j->>'start', '?')\n  FROM r WHERE r.j->>'type' = 'created' AND NOT EXISTS (SELECT 1 FROM who)\n  RETURNING id\n)\nSELECT r.j->>'type' AS type, (SELECT count(*) FROM made) AS created, (SELECT count(*) FROM moved) AS rescheduled,\n       (SELECT count(*) FROM gone) AS cancelled, (SELECT count(*) FROM lost) AS unmatched FROM r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "leadflowDbCred01",
+          "name": "LeadFlow DB"
+        }
+      }
+    },
+    {
+      "id": "fb02c1e5-0592-5eb6-9704-5b8a7cf387b8",
+      "name": "Answer OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "7b1ec8a4-fcb7-5698-ad5c-7ae6a223667f",
+      "name": "Refuse",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Cal.com webhook": {
+      "main": [
+        [
+          {
+            "node": "Check signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check signature": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Save booking",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refuse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save booking": {
+      "main": [
+        [
+          {
+            "node": "Answer OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
+  },
+  "active": false
+}

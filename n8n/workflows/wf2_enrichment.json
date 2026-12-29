@@ -36,7 +36,7 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- Take up to 10 new companies and mark them so a parallel run cannot pick them twice.\nUPDATE companies SET status = 'enriching'\nWHERE id IN (\n  SELECT id FROM companies WHERE status = 'new'\n  ORDER BY id LIMIT 10\n  FOR UPDATE SKIP LOCKED\n)\nRETURNING id, name, domain, city, industry;",
+        "query": "-- Take up to 10 companies and mark them so a parallel run cannot pick them twice.\n-- A failed call is tried again after 10 minutes, a crashed run after an hour, 3 tries at most.\nUPDATE companies SET status = 'enriching', enrich_attempts = enrich_attempts + 1\nWHERE id IN (\n  SELECT id FROM companies\n  WHERE status = 'new'\n     OR (enrich_attempts < 3 AND status = 'error' AND updated_at < now() - interval '10 minutes')\n     OR (enrich_attempts < 3 AND status = 'enriching' AND updated_at < now() - interval '1 hour')\n  ORDER BY id LIMIT 10\n  FOR UPDATE SKIP LOCKED\n)\nRETURNING id, name, domain, city, industry;",
         "options": {}
       },
       "id": "b2",
@@ -53,6 +53,42 @@
           "name": "LeadFlow DB"
         }
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-row",
+              "leftValue": "={{ !!$json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf2-guard",
+      "name": "Anything to do?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        100
+      ],
+      "notesInFlow": true,
+      "notes": "The Postgres node returns {success: true} when the query gives no rows."
     },
     {
       "parameters": {
@@ -91,7 +127,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        440,
+        660,
         100
       ],
       "onError": "continueRegularOutput"
@@ -106,7 +142,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        660,
+        880,
         100
       ]
     },
@@ -140,7 +176,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        880,
+        1100,
         100
       ]
     },
@@ -169,7 +205,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1100,
+        1320,
         0
       ],
       "onError": "continueRegularOutput",
@@ -187,14 +223,14 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1320,
+        1540,
         0
       ]
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- Writes the enrichment result, the named contacts and the cost of the call in one statement.\nWITH r AS (SELECT $1::jsonb AS j),\nupd AS (\n  UPDATE companies c SET\n    status      = CASE WHEN NOT (r.j->>'ok')::boolean THEN 'error'\n                       WHEN (r.j->'result'->>'is_company_site')::boolean THEN 'enriched'\n                       ELSE 'skipped' END,\n    summary     = COALESCE(r.j->'result'->>'summary', c.summary),\n    industry    = COALESCE(r.j->'result'->>'industry', c.industry),\n    size_hint   = COALESCE(r.j->'result'->>'size_hint', c.size_hint),\n    pain_points = CASE WHEN (r.j->>'ok')::boolean\n                       THEN ARRAY(SELECT jsonb_array_elements_text(r.j->'result'->'pain_points'))\n                       ELSE c.pain_points END,\n    error       = r.j->>'error'\n  FROM r\n  WHERE c.id = (r.j->>'company_id')::bigint\n  RETURNING c.id\n),\nins AS (\n  INSERT INTO contacts (company_id, full_name, title, source)\n  SELECT (r.j->>'company_id')::bigint, p->>'full_name', p->>'title', 'website'\n  FROM r, jsonb_array_elements(COALESCE(r.j->'result'->'people', '[]'::jsonb)) AS p\n  WHERE (r.j->>'ok')::boolean\n  ON CONFLICT (company_id, full_name) DO NOTHING\n  RETURNING id\n),\ncost AS (\n  INSERT INTO costs (workflow, provider, model, units_in, units_out, usd, company_id)\n  SELECT 'WF2 Enrichment', 'llm', r.j->>'model', (r.j->>'tokens_in')::int, (r.j->>'tokens_out')::int,\n         (r.j->>'usd')::numeric, (r.j->>'company_id')::bigint\n  FROM r WHERE (r.j->>'called_llm')::boolean\n  RETURNING id\n)\nSELECT (r.j->>'company_id')::bigint AS company_id,\n       (SELECT count(*) FROM upd) AS company_updated,\n       (SELECT count(*) FROM ins) AS contacts_added,\n       r.j->>'error' AS error\nFROM r;",
+        "query": "-- Writes the enrichment result, the named contacts and the cost of the call in one statement.\nWITH r AS (SELECT $1::jsonb AS j),\nupd AS (\n  UPDATE companies c SET\n    status      = CASE WHEN NOT (r.j->>'ok')::boolean THEN 'error'\n                       WHEN (r.j->'result'->>'is_company_site')::boolean THEN 'enriched'\n                       ELSE 'skipped' END,\n    summary     = COALESCE(r.j->'result'->>'summary', c.summary),\n    industry    = COALESCE(r.j->'result'->>'industry', c.industry),\n    size_hint   = COALESCE(r.j->'result'->>'size_hint', c.size_hint),\n    has_production = COALESCE((r.j->'result'->>'has_production')::boolean, c.has_production),\n    pain_points = CASE WHEN (r.j->>'ok')::boolean\n                       THEN ARRAY(SELECT jsonb_array_elements_text(r.j->'result'->'pain_points'))\n                       ELSE c.pain_points END,\n    error       = r.j->>'error'\n  FROM r\n  WHERE c.id = (r.j->>'company_id')::bigint\n  RETURNING c.id\n),\nins AS (\n  INSERT INTO contacts (company_id, full_name, title, source)\n  SELECT (r.j->>'company_id')::bigint, p->>'full_name', p->>'title', 'website'\n  FROM r, jsonb_array_elements(COALESCE(r.j->'result'->'people', '[]'::jsonb)) AS p\n  WHERE (r.j->>'ok')::boolean\n  ON CONFLICT (company_id, full_name) DO NOTHING\n  RETURNING id\n),\ncost AS (\n  INSERT INTO costs (workflow, provider, model, units_in, units_out, usd, company_id)\n  SELECT 'WF2 Enrichment', 'llm', r.j->>'model', (r.j->>'tokens_in')::int, (r.j->>'tokens_out')::int,\n         (r.j->>'usd')::numeric, (r.j->>'company_id')::bigint\n  FROM r WHERE (r.j->>'called_llm')::boolean\n  RETURNING id\n)\nSELECT (r.j->>'company_id')::bigint AS company_id,\n       (SELECT count(*) FROM upd) AS company_updated,\n       (SELECT count(*) FROM ins) AS contacts_added,\n       r.j->>'error' AS error\nFROM r;",
         "options": {
           "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
         }
@@ -204,7 +240,7 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.6,
       "position": [
-        1540,
+        1760,
         0
       ],
       "credentials": {
@@ -227,7 +263,7 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.6,
       "position": [
-        1100,
+        1320,
         200
       ],
       "credentials": {
@@ -265,7 +301,7 @@
       "main": [
         [
           {
-            "node": "Fetch homepage",
+            "node": "Anything to do?",
             "type": "main",
             "index": 0
           }
@@ -333,10 +369,22 @@
           }
         ]
       ]
+    },
+    "Anything to do?": {
+      "main": [
+        [
+          {
+            "node": "Fetch homepage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
-    "executionOrder": "v1"
+    "executionOrder": "v1",
+    "errorWorkflow": "lfWF9ErrorAlert1"
   },
   "active": false
 }
